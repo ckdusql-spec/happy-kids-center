@@ -4,7 +4,7 @@ import TaskDialog from '@/components/TaskDialog'
 import AttendancePicker from '@/components/AttendancePicker'
 import MakeupBalanceCard from '@/components/MakeupBalanceCard'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import { recordAttendance } from '@/lib/recordAttendance'
 import { saveScheduleRows } from '@/lib/saveScheduleRows'
@@ -971,6 +971,8 @@ export default function AdminPage() {
   const [childSearch, setChildSearch] = useState('')
   const [studentSearch, setStudentSearch] = useState('')
 
+  const attendanceSavingRef=useRef(false)
+  const [attendanceSaving,setAttendanceSaving]=useState(false)
   const [recordModal, setRecordModal] = useState<RecordModalState>({
     open: false,
     entry: null,
@@ -1928,15 +1930,13 @@ async function handleSaveSchedule(dateStr:string,hourSlot:string,staffId:number)
     try {
       const child = children.find((c) => Number(c.id) === Number(row.child_id))
       const ok = window.confirm(
-        `${row.date} ${row.time_slot.slice(0, 2)}:${String(row.minute_slot ?? 0).padStart(2, '0')} ${child?.child_name ?? '학생'} 일정 1건만 취소할까요? 출결 기록이 있으면 취소되지 않습니다.`
+        `${row.date} ${row.time_slot.slice(0, 2)}:${String(row.minute_slot ?? 0).padStart(2, '0')} ${child?.child_name ?? '학생'} 일정 1건만 취소할까요? 출석·결석 기록은 보존하고 시간표에서 삭제합니다.`
       )
       if (!ok) return
 
       await deleteScheduleRowOnly(row)
 
-      await loadSchedules()
-      await loadMakeupSchedules()
-      await loadClassLogsForVisibleScheduleRange()
+      await Promise.all([loadSchedules(),loadMakeupSchedules(),loadClassLogsForVisibleScheduleRange()])
       if (childInfoModal.open && childInfoModal.child && Number(childInfoModal.child.id) === Number(row.child_id)) {
         await refreshOpenChildInfo()
       }
@@ -1953,16 +1953,14 @@ async function handleSaveSchedule(dateStr:string,hourSlot:string,staffId:number)
 
       const ok = window.confirm(
         item.isGroup
-          ? '이 그룹수업의 선택된 학생 일정 1건만 취소할까요? 출결 기록이 있으면 취소되지 않습니다.'
-          : '이 일정 1건만 취소할까요? 출결 기록이 있으면 취소되지 않습니다.'
+          ? '이 그룹수업의 선택된 학생 일정 1건만 취소할까요? 출석·결석 기록은 보존하고 시간표에서 삭제합니다.'
+          : '이 일정 1건만 취소할까요? 출석·결석 기록은 보존하고 시간표에서 삭제합니다.'
       )
       if (!ok) return
 
       await deleteScheduleRowOnly(targetRow)
 
-      await loadSchedules()
-      await loadMakeupSchedules()
-      await loadClassLogsForVisibleScheduleRange()
+      await Promise.all([loadSchedules(),loadMakeupSchedules(),loadClassLogsForVisibleScheduleRange()])
       if (childInfoModal.open && childInfoModal.child && Number(childInfoModal.child.id) === Number(targetRow.child_id)) {
         await refreshOpenChildInfo()
       }
@@ -2102,16 +2100,19 @@ async function handleSaveSchedule(dateStr:string,hourSlot:string,staffId:number)
   }
 
   async function handleSaveAttendanceFromModal(){
+ const entry=recordModal.entry;if(!entry||attendanceSavingRef.current)return
+ attendanceSavingRef.current=true;setAttendanceSaving(true)
  try{
-  const entry=recordModal.entry;if(!entry)return
-  const targets=entry.is_group&&entry.group_id?allScheduleEntries.filter(row=>row.is_active&&row.is_group&&row.group_id===entry.group_id&&row.date===entry.date&&row.time_slot===entry.time_slot&&Number(row.minute_slot??0)===Number(entry.minute_slot??0)&&Number(row.child_id)===Number(entry.child_id)):[entry]
-  const makeup=recordMakeupDate?{date:recordMakeupDate,timeSlot:recordMakeupHour,minuteSlot:Number(recordMakeupMinute)}:null
-  await recordAttendance(targets.map(row=>row.id),recordModal.status,makeup)
-  await Promise.all([loadSchedules(),loadClassLogsForVisibleScheduleRange(),loadMakeupSchedules()])
-  if(entry.child_id)await loadScheduleChildAbsentLogs(Number(entry.child_id))
-  if(childInfoModal.open)await refreshOpenChildInfo()
-  setRecordModal({open:false,entry:null,status:'attended'});setRecordMakeupDate('');setMessage('출결과 보강 예약이 저장되었습니다.')
+ const targets=entry.is_group&&entry.group_id?allScheduleEntries.filter(row=>row.is_active&&row.is_group&&row.group_id===entry.group_id&&row.date===entry.date&&row.time_slot===entry.time_slot&&Number(row.minute_slot??0)===Number(entry.minute_slot??0)&&Number(row.child_id)===Number(entry.child_id)):[entry]
+ const makeup=recordMakeupDate?{date:recordMakeupDate,timeSlot:recordMakeupHour,minuteSlot:Number(recordMakeupMinute)}:null
+ await recordAttendance(targets.map(row=>row.id),recordModal.status,makeup)
+ setRecordModal({open:false,entry:null,status:'attended'});setRecordMakeupDate('');setMessage('출결이 저장되었습니다.')
+ try{
+ await Promise.all([loadClassLogsForVisibleScheduleRange(),...(makeup?[loadSchedules(),loadMakeupSchedules()]:[])])
+ if(childInfoModal.open)await refreshOpenChildInfo()
+ }catch{setMessage('출결은 저장됐지만 화면 갱신에 실패했습니다. 새로고침해 주세요.')}
  }catch(err:any){setMessage(err.message||'출결 저장 실패')}
+ finally{attendanceSavingRef.current=false;setAttendanceSaving(false)}
 }
 
   async function saveGroupUnitPrice(childId: number, value: string) {
@@ -4541,9 +4542,10 @@ async function handleSaveSchedule(dateStr:string,hourSlot:string,staffId:number)
 
               <div className="dialog-actions">
                 <button
+                  disabled={attendanceSaving}
                   onClick={handleSaveAttendanceFromModal}
                   className="flex-1 rounded-2xl bg-blue-700 px-4 py-4 text-2xl font-bold text-white"
-                >출결 저장</button>
+                >{attendanceSaving?'저장 중…':'출결 저장'}</button>
                 <button
                   onClick={() => {
                     setRecordModal({
